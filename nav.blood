@@ -1,0 +1,329 @@
+namespace blood_robotics
+
+@derive(Copy)
+pub struct Waypoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub fn Waypoint.new(x: f64, y: f64) -> Waypoint {
+    Waypoint { x, y }
+}
+
+pub struct NavConfig {
+    pub goal_tolerance: f64,
+    pub lookahead_dist: f64,
+    pub max_linear: f64,
+    pub max_angular: f64,
+    pub linear_pid: PidConfig,
+    pub angular_pid: PidConfig,
+}
+
+pub fn NavConfig.default() -> NavConfig {
+    NavConfig {
+        goal_tolerance: 0.15,
+        lookahead_dist: 0.8,
+        max_linear: 1.5,
+        max_angular: 3.0,
+        linear_pid: PidConfig {
+            kp: 1.4,
+            ki: 0.0,
+            kd: 0.1,
+            output_min: 0.0,
+            output_max: 1.5,
+            integral_min: -1.0,
+            integral_max: 1.0,
+        },
+        angular_pid: PidConfig {
+            kp: 3.5,
+            ki: 0.0,
+            kd: 0.2,
+            output_min: -3.0,
+            output_max: 3.0,
+            integral_min: -1.5,
+            integral_max: 1.5,
+        },
+    }
+}
+
+@derive(Copy)
+pub struct NavState {
+    pub waypoint_index: u64,
+    pub linear_pid: PidState,
+    pub angular_pid: PidState,
+    pub complete: bool,
+}
+
+pub fn NavState.new() -> NavState {
+    NavState {
+        waypoint_index: 0,
+        linear_pid: PidState.new(),
+        angular_pid: PidState.new(),
+        complete: false,
+    }
+}
+
+/// Wraps an angle in radians to the range [-PI, PI].
+pub fn normalize_angle(angle: f64) -> f64 {
+    let two_pi = 2.0 * std.f64.PI
+    let a = angle
+    while a > std.f64.PI {
+        a -= two_pi
+    }
+    while a < -std.f64.PI {
+        a += two_pi
+    }
+    a
+}
+
+/// Euclidean distance between a 2D pose and a target waypoint.
+pub fn waypoint_distance(pose: Pose2D, target: Waypoint) -> f64 {
+    std.f64.hypot(target.x - pose.x, target.y - pose.y)
+}
+
+/// Signed shortest-arc heading error (radians) from pose.theta to the bearing toward target.
+pub fn heading_error(pose: Pose2D, target: Waypoint) -> f64 {
+    let bearing = std.f64.atan2(target.y - pose.y, target.x - pose.x)
+    normalize_angle(bearing - pose.theta)
+}
+
+/// Computes a pure-pursuit-style heading + distance Twist2D command using PID controllers.
+pub fn nav_twist_cmd(
+    cfg: NavConfig,
+    state: NavState,
+    pose: Pose2D,
+    target: Waypoint,
+    dt: f64,
+) -> (Twist2D, NavState) {
+    let dist = waypoint_distance(pose, target)
+    if dist <= cfg.goal_tolerance {
+        return (Twist2D { linear: 0.0, angular: 0.0 }, state)
+    }
+
+    let ang_err = heading_error(pose, target)
+    let (raw_w, next_ang_pid) = pid_step(cfg.angular_pid, state.angular_pid, 0.0, -ang_err, dt)
+
+    // Blend PID distance control with a pure-pursuit lookahead curvature factor
+    // and cosine heading gating so sharp turns slow down instead of arcing wide.
+    let (raw_v, next_lin_pid) = pid_step(cfg.linear_pid, state.linear_pid, dist, 0.0, dt)
+    let (_, heading_cos) = std.f64.sin_cos(ang_err)
+    let align_gain = if heading_cos > 0.0 { heading_cos } else { 0.0 }
+    let curvature_scale = if cfg.lookahead_dist > 0.0 && dist < cfg.lookahead_dist {
+        clamp_f64(dist / cfg.lookahead_dist, 0.25, 1.0)
+    } else {
+        1.0
+    }
+
+    let linear = clamp_f64(raw_v * align_gain * curvature_scale, 0.0, cfg.max_linear)
+    let angular = clamp_f64(raw_w, -cfg.max_angular, cfg.max_angular)
+
+    let next_state = NavState {
+        waypoint_index: state.waypoint_index,
+        linear_pid: next_lin_pid,
+        angular_pid: next_ang_pid,
+        complete: state.complete,
+    }
+    (Twist2D { linear, angular }, next_state)
+}
+
+/// Runs one closed-loop 2D navigation tick against RobotHw with safety/E-stop/battery gating.
+pub fn nav_tick(
+    drive_cfg: DiffDriveConfig,
+    nav_cfg: NavConfig,
+    nav_state: NavState,
+    safety: SafetyState,
+    safety_model: SafetyModel,
+    waypoints: [Waypoint],
+    dt: f64,
+) -> (SafetyState, NavState) needs { RobotHw } {
+    let cur_safety = safety
+
+    if RobotHw.estop_active() && !cur_safety.estop_latched {
+        if SafetyModel.apply(safety_model, cur_safety, .TriggerEStop) is .Some(s) {
+            cur_safety = s
+        }
+    }
+
+    if RobotHw.read_battery() == .Critical && cur_safety.battery != .Critical {
+        cur_safety = SafetyState {
+            mode: if cur_safety.estop_latched { .EStop } else { .Failsafe },
+            motors_energized: false,
+            estop_latched: cur_safety.estop_latched,
+            watchdog_ticks: 0,
+            battery: .Critical,
+        }
+    }
+
+    if !cur_safety.motors_energized || cur_safety.estop_latched {
+        RobotHw.command_wheels(WheelVelocities { left: 0.0, right: 0.0 })
+        RobotHw.step_physics(dt)
+        return (cur_safety, nav_state)
+    }
+
+    if nav_state.complete || nav_state.waypoint_index >= waypoints.len() {
+        let done_state = NavState {
+            waypoint_index: waypoints.len(),
+            linear_pid: PidState.new(),
+            angular_pid: PidState.new(),
+            complete: true,
+        }
+        RobotHw.command_wheels(WheelVelocities { left: 0.0, right: 0.0 })
+        RobotHw.step_physics(dt)
+        return (cur_safety, done_state)
+    }
+
+    let pose = RobotHw.read_pose()
+    let target = waypoints[nav_state.waypoint_index]
+    let dist = waypoint_distance(pose, target)
+
+    if dist <= nav_cfg.goal_tolerance {
+        let next_idx = nav_state.waypoint_index + 1
+        let advanced = NavState {
+            waypoint_index: next_idx,
+            linear_pid: PidState.new(),
+            angular_pid: PidState.new(),
+            complete: next_idx >= waypoints.len(),
+        }
+        RobotHw.command_wheels(WheelVelocities { left: 0.0, right: 0.0 })
+        RobotHw.step_physics(dt)
+        return (cur_safety, advanced)
+    }
+
+    let (twist, next_nav) = nav_twist_cmd(nav_cfg, nav_state, pose, target, dt)
+    let wheels = diff_drive_ik(drive_cfg, twist)
+    RobotHw.command_wheels(wheels)
+    RobotHw.step_physics(dt)
+    (cur_safety, next_nav)
+}
+
+pub struct MissionSummary {
+    pub ticks: u64,
+    pub waypoints_reached: u64,
+    pub total_waypoints: u64,
+    pub completed: bool,
+    pub estop_triggered: bool,
+    pub final_mode: RobotMode,
+    pub final_pose: Pose2D,
+    pub path_length: f64,
+    pub max_speed: f64,
+}
+
+/// Runs a deterministic multi-waypoint HIL mission with optional mid-mission E-stop injection.
+pub fn run_mission(
+    drive_cfg: DiffDriveConfig,
+    nav_cfg: NavConfig,
+    waypoints: [Waypoint],
+    dt: f64,
+    max_ticks: u64,
+    estop_at_tick: Option<u64>,
+) -> MissionSummary {
+    let safety_model = SafetyModel.new(10)
+    let safety = match SafetyModel.apply(safety_model, SafetyState.initial(), .Arm) {
+        .Some(s) => s,
+        .None => SafetyState.initial(),
+    }
+    if SafetyModel.apply(safety_model, safety, .EnterAuto) is .Some(auto_s) {
+        safety = auto_s
+    }
+
+    let nav_state = NavState.new()
+    let cur_pose = Pose2D.origin()
+    let ticks: u64 = 0
+    let path_length = 0.0
+    let max_speed = 0.0
+
+    for tick in 0..max_ticks {
+        if nav_state.complete || safety.estop_latched {
+            break
+        }
+        let estop_now = match estop_at_tick {
+            .Some(trigger_tick) => tick >= trigger_tick,
+            .None => false,
+        }
+        let prev_pose = cur_pose
+        let sim = SimHwState.new(prev_pose)
+        provide { SimRobotHw(drive_cfg, move sim, estop_now, .Nominal) } {
+            let (next_safety, next_nav) = nav_tick(
+                drive_cfg,
+                nav_cfg,
+                nav_state,
+                safety,
+                safety_model,
+                waypoints,
+                dt,
+            )
+            safety = next_safety
+            nav_state = next_nav
+            cur_pose = RobotHw.read_pose()
+        }
+        let step_dist = std.f64.hypot(cur_pose.x - prev_pose.x, cur_pose.y - prev_pose.y)
+        path_length += step_dist
+        if dt > 0.0 {
+            let speed = step_dist / dt
+            if speed > max_speed {
+                max_speed = speed
+            }
+        }
+        ticks += 1
+    }
+
+    MissionSummary {
+        ticks,
+        waypoints_reached: nav_state.waypoint_index,
+        total_waypoints: waypoints.len(),
+        completed: nav_state.complete,
+        estop_triggered: safety.estop_latched,
+        final_mode: safety.mode,
+        final_pose: cur_pose,
+        path_length,
+        max_speed,
+    }
+}
+
+test "normalize_angle wraps into [-pi, pi]" {
+    verify.property(seed: 303, trials: 200) { mut t =>
+        let raw = t.int_span(-1000, 1000).to_f64() * 0.1
+        let wrapped = normalize_angle(raw)
+        wrapped >= -std.f64.PI && wrapped <= std.f64.PI
+    }
+}
+
+test "2d multi-waypoint mission reaches all targets" {
+    let drive_cfg = DiffDriveConfig { wheel_base: 0.4, max_wheel_speed: 3.0 }
+    let nav_cfg = NavConfig.default()
+    let route = [
+        Waypoint.new(2.0, 0.0),
+        Waypoint.new(2.0, 2.0),
+        Waypoint.new(0.0, 2.0),
+        Waypoint.new(0.0, 0.0),
+    ]
+    let summary = run_mission(drive_cfg, nav_cfg, route, 0.05, 800, .None)
+
+    assert summary.completed
+    assert summary.waypoints_reached == 4
+    assert summary.total_waypoints == 4
+    assert !summary.estop_triggered
+    assert summary.final_mode == .AutoNav
+    assert std.f64.hypot(summary.final_pose.x, summary.final_pose.y) <= nav_cfg.goal_tolerance + 0.01
+    assert summary.path_length > 7.2
+}
+
+test "2d navigation halts immediately on mid-mission estop" {
+    let drive_cfg = DiffDriveConfig { wheel_base: 0.4, max_wheel_speed: 3.0 }
+    let nav_cfg = NavConfig.default()
+    let route = [
+        Waypoint.new(2.0, 0.0),
+        Waypoint.new(2.0, 2.0),
+        Waypoint.new(0.0, 2.0),
+        Waypoint.new(0.0, 0.0),
+    ]
+    let estop_tick: u64 = 40
+    let summary = run_mission(drive_cfg, nav_cfg, route, 0.05, 800, .Some(estop_tick))
+
+    assert summary.estop_triggered
+    assert !summary.completed
+    assert summary.final_mode == .EStop
+    assert summary.ticks == estop_tick + 1
+    assert summary.path_length > 0.1
+    assert summary.path_length < 2.0
+}

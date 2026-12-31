@@ -1,0 +1,202 @@
+namespace blood_robotics
+
+@derive(Copy)
+pub struct PidConfig {
+    pub kp: f64,
+    pub ki: f64,
+    pub kd: f64,
+    pub output_min: f64,
+    pub output_max: f64,
+    pub integral_min: f64,
+    pub integral_max: f64,
+}
+
+@derive(Copy)
+pub struct PidState {
+    pub integral: f64,
+    pub prev_measurement: f64,
+    pub initialized: bool,
+}
+
+pub fn PidState.new() -> PidState {
+    PidState {
+        integral: 0.0,
+        prev_measurement: 0.0,
+        initialized: false,
+    }
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Steps a discrete PID controller with anti-windup and derivative-on-measurement.
+pub fn pid_step(
+    cfg: PidConfig,
+    state: PidState,
+    setpoint: f64,
+    measurement: f64,
+    dt: f64,
+) -> (f64, PidState) {
+    if dt <= 0.0 {
+        return (clamp_f64(0.0, cfg.output_min, cfg.output_max), state)
+    }
+
+    let err = setpoint - measurement
+    let next_integral = clamp_f64(
+        state.integral + err * dt,
+        cfg.integral_min,
+        cfg.integral_max,
+    )
+
+    let deriv = if state.initialized {
+        (state.prev_measurement - measurement) * (1.0 / dt)
+    } else {
+        0.0
+    }
+
+    let raw_out = cfg.kp * err + cfg.ki * next_integral + cfg.kd * deriv
+    let out = clamp_f64(raw_out, cfg.output_min, cfg.output_max)
+
+    let next_state = PidState {
+        integral: next_integral,
+        prev_measurement: measurement,
+        initialized: true,
+    }
+    (out, next_state)
+}
+
+@derive(Copy)
+pub struct DiffDriveConfig {
+    pub wheel_base: f64,
+    pub max_wheel_speed: f64,
+}
+
+@derive(Copy)
+pub struct WheelVelocities {
+    pub left: f64,
+    pub right: f64,
+}
+
+@derive(Copy)
+pub struct Twist2D {
+    pub linear: f64,
+    pub angular: f64,
+}
+
+@derive(Copy)
+pub struct Pose2D {
+    pub x: f64,
+    pub y: f64,
+    pub theta: f64,
+}
+
+pub fn Pose2D.origin() -> Pose2D {
+    Pose2D { x: 0.0, y: 0.0, theta: 0.0 }
+}
+
+/// Inverse kinematics: (linear_vel, angular_vel) -> (left, right) wheel speeds, scaled to max_wheel_speed.
+pub fn diff_drive_ik(cfg: DiffDriveConfig, twist: Twist2D) -> WheelVelocities {
+    let half_base = cfg.wheel_base * 0.5
+    let raw_left = twist.linear - twist.angular * half_base
+    let raw_right = twist.linear + twist.angular * half_base
+
+    let abs_left = abs_f64(raw_left)
+    let abs_right = abs_f64(raw_right)
+    let max_mag = if abs_left > abs_right { abs_left } else { abs_right }
+
+    if cfg.max_wheel_speed > 0.0 && max_mag > cfg.max_wheel_speed {
+        let scale = cfg.max_wheel_speed / max_mag
+        WheelVelocities { left: raw_left * scale, right: raw_right * scale }
+    } else {
+        WheelVelocities { left: raw_left, right: raw_right }
+    }
+}
+
+/// Forward kinematics: (left, right) wheel speeds -> (linear_vel, angular_vel).
+pub fn diff_drive_fk(cfg: DiffDriveConfig, wheels: WheelVelocities) -> Twist2D {
+    let linear = (wheels.left + wheels.right) * 0.5
+    let angular = if cfg.wheel_base > 0.0 {
+        (wheels.right - wheels.left) / cfg.wheel_base
+    } else {
+        0.0
+    }
+    Twist2D { linear, angular }
+}
+
+/// Integrates a 2D pose using midpoint integration over dt seconds.
+pub fn integrate_pose(pose: Pose2D, twist: Twist2D, dt: f64) -> Pose2D {
+    if dt <= 0.0 {
+        return pose
+    }
+    let d_theta = twist.angular * dt
+    let mid_theta = pose.theta + d_theta * 0.5
+    let (s, c) = std.f64.sin_cos(mid_theta)
+    Pose2D {
+        x: pose.x + twist.linear * c * dt,
+        y: pose.y + twist.linear * s * dt,
+        theta: pose.theta + d_theta,
+    }
+}
+
+test "pid converges on 1d plant" {
+    let cfg = PidConfig {
+        kp: 2.0,
+        ki: 0.5,
+        kd: 0.1,
+        output_min: -10.0,
+        output_max: 10.0,
+        integral_min: -5.0,
+        integral_max: 5.0,
+    }
+    let state = PidState.new()
+    let pos = 0.0
+    let target = 5.0
+    let dt: f64 = 0.05
+
+    for _ in 0..250 {
+        let (u, next_s) = pid_step(cfg, state, target, pos, dt)
+        state = next_s
+        pos += u * dt
+    }
+    assert abs_f64(target - pos) < 0.05
+}
+
+test "pid output and integral stay bounded" {
+    let cfg = PidConfig {
+        kp: 3.0,
+        ki: 1.5,
+        kd: 0.4,
+        output_min: -12.0,
+        output_max: 12.0,
+        integral_min: -4.0,
+        integral_max: 4.0,
+    }
+    verify.property(seed: 101, trials: 200) { mut t =>
+        let sp = t.int_span(-100, 100).to_f64()
+        let meas = t.int_span(-100, 100).to_f64()
+        let dt = t.uint_span(1, 50).to_f64() * 0.01
+        let (out, next_s) = pid_step(cfg, PidState.new(), sp, meas, dt)
+        out >= cfg.output_min
+            && out <= cfg.output_max
+            && next_s.integral >= cfg.integral_min
+            && next_s.integral <= cfg.integral_max
+    }
+}
+
+test "diff drive fk inverts ik within max speed" {
+    let cfg = DiffDriveConfig { wheel_base: 0.4, max_wheel_speed: 5.0 }
+    verify.property(seed: 202, trials: 200) { mut t =>
+        let v = t.int_span(-20, 20).to_f64() * 0.1
+        let w = t.int_span(-30, 30).to_f64() * 0.1
+        let twist = Twist2D { linear: v, angular: w }
+        let wheels = diff_drive_ik(cfg, twist)
+        let recovered = diff_drive_fk(cfg, wheels)
+        abs_f64(recovered.linear - twist.linear) < 1.0e-9
+            && abs_f64(recovered.angular - twist.angular) < 1.0e-9
+    }
+}

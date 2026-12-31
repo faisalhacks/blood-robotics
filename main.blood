@@ -1,0 +1,87 @@
+namespace blood_robotics
+
+fn mode_name(mode: RobotMode) -> str {
+    match mode {
+        .Idle => "Idle",
+        .Armed => "Armed",
+        .AutoNav => "AutoNav",
+        .EStop => "EStop",
+        .Failsafe => "Failsafe",
+    }
+}
+
+fn format_summary(label: str, s: MissionSummary) -> str {
+    let status = if s.completed {
+        "COMPLETED"
+    } else if s.estop_triggered {
+        "HALTED (E-STOP)"
+    } else {
+        "INCOMPLETE"
+    }
+    let m = mode_name(s.final_mode)
+    let x = s.final_pose.x
+    let y = s.final_pose.y
+    let theta = s.final_pose.theta
+    let dist = s.path_length
+    let speed = s.max_speed
+    "[$label]\n  status:     $status\n  mode:       $m\n  waypoints:  ${s.waypoints_reached}/${s.total_waypoints}\n  ticks:      ${s.ticks}\n  final_pose: (x=$x, y=$y, theta=$theta)\n  path_len:   $dist m\n  max_speed:  $speed m/s\n"
+}
+
+fn run_calibration_1d(drive_cfg: DiffDriveConfig, target_x: f64) -> f64 {
+    let pid_cfg = PidConfig {
+        kp: 1.8,
+        ki: 0.0,
+        kd: 0.15,
+        output_min: -3.0,
+        output_max: 3.0,
+        integral_min: -2.0,
+        integral_max: 2.0,
+    }
+    let safety_model = SafetyModel.new(10)
+    let safety = match SafetyModel.apply(safety_model, SafetyState.initial(), .Arm) {
+        .Some(s) => s,
+        .None => SafetyState.initial(),
+    }
+    let pid_state = PidState.new()
+    let sim = SimHwState.new(Pose2D.origin())
+    provide { SimRobotHw(drive_cfg, move sim, false, .Nominal) } {
+        for _ in 0..160 {
+            let (next_safety, next_pid) = control_tick_x(
+                drive_cfg,
+                pid_cfg,
+                pid_state,
+                safety,
+                safety_model,
+                target_x,
+                0.05,
+            )
+            safety = next_safety
+            pid_state = next_pid
+        }
+        RobotHw.read_pose().x
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    let banner = greet()
+    let drive_cfg = DiffDriveConfig { wheel_base: 0.4, max_wheel_speed: 3.0 }
+    let nav_cfg = NavConfig.default()
+    let route = [
+        Waypoint.new(2.0, 0.0),
+        Waypoint.new(2.0, 2.0),
+        Waypoint.new(0.0, 2.0),
+        Waypoint.new(0.0, 0.0),
+    ]
+
+    let cal_x = run_calibration_1d(drive_cfg, 2.0)
+    let nominal = run_mission(drive_cfg, nav_cfg, route, 0.05, 800, .None)
+    let aborted = run_mission(drive_cfg, nav_cfg, route, 0.05, 800, .Some(40))
+
+    let nom_str = format_summary("Nominal Mission", nominal)
+    let abort_str = format_summary("E-Stop Injection (tick 40)", aborted)
+    let report = "${banner}1D calibration (target x=2.0 m): reached x=$cal_x m\n\n2D square patrol (4 waypoints):\n\n$nom_str\n$abort_str"
+
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out(report)?
+    }
+}

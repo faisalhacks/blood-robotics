@@ -1,0 +1,6 @@
+Package {
+    name: "blood_robotics"
+    version: "0.1.0"
+    entry: "blood_robotics.main"
+    deps: [Dep { name: "verify", source: .Blood }]
+}

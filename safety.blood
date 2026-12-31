@@ -1,0 +1,301 @@
+namespace blood_robotics
+
+@derive(Copy, Eq, Hash)
+pub enum RobotMode {
+    Idle,
+    Armed,
+    AutoNav,
+    EStop,
+    Failsafe,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum BatteryLevel {
+    Nominal,
+    Low,
+    Critical,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SafetyState {
+    pub mode: RobotMode,
+    pub motors_energized: bool,
+    pub estop_latched: bool,
+    pub watchdog_ticks: u8,
+    pub battery: BatteryLevel,
+}
+
+@derive(Copy, Eq)
+pub enum SafetyAction {
+    Arm,
+    Disarm,
+    EnterAuto,
+    ExitAuto,
+    TriggerEStop,
+    ResetEStop,
+    WatchdogTick,
+    FeedWatchdog,
+    BatteryDrop,
+    BatteryRecover,
+}
+
+@derive(Copy)
+pub struct SafetyModel {
+    pub max_watchdog_ticks: u8,
+    pub buggy_estop: bool,
+}
+
+pub fn SafetyModel.new(max_watchdog_ticks: u8) -> SafetyModel {
+    SafetyModel { max_watchdog_ticks, buggy_estop: false }
+}
+
+pub fn SafetyState.initial() -> SafetyState {
+    SafetyState {
+        mode: .Idle,
+        motors_energized: false,
+        estop_latched: false,
+        watchdog_ticks: 0,
+        battery: .Nominal,
+    }
+}
+
+pub fn SafetyModel.apply(m: SafetyModel, s: SafetyState, a: SafetyAction) -> Option<SafetyState> {
+    match a {
+        .Arm => {
+            if s.estop_latched || s.battery == .Critical || s.mode != .Idle {
+                return .None
+            }
+            .Some(SafetyState {
+                mode: .Armed,
+                motors_energized: true,
+                estop_latched: false,
+                watchdog_ticks: 0,
+                battery: s.battery,
+            })
+        }
+        .Disarm => {
+            if s.mode != .Armed && s.mode != .AutoNav {
+                return .None
+            }
+            .Some(SafetyState {
+                mode: .Idle,
+                motors_energized: false,
+                estop_latched: s.estop_latched,
+                watchdog_ticks: 0,
+                battery: s.battery,
+            })
+        }
+        .EnterAuto => {
+            if s.estop_latched || s.battery != .Nominal || s.mode != .Armed {
+                return .None
+            }
+            .Some(SafetyState {
+                mode: .AutoNav,
+                motors_energized: true,
+                estop_latched: false,
+                watchdog_ticks: 0,
+                battery: s.battery,
+            })
+        }
+        .ExitAuto => {
+            if s.mode != .AutoNav {
+                return .None
+            }
+            .Some(SafetyState {
+                mode: .Armed,
+                motors_energized: true,
+                estop_latched: s.estop_latched,
+                watchdog_ticks: 0,
+                battery: s.battery,
+            })
+        }
+        .TriggerEStop => {
+            if s.estop_latched {
+                return .None
+            }
+            let next_motors = if m.buggy_estop { s.motors_energized } else { false }
+            .Some(SafetyState {
+                mode: .EStop,
+                motors_energized: next_motors,
+                estop_latched: true,
+                watchdog_ticks: 0,
+                battery: s.battery,
+            })
+        }
+        .ResetEStop => {
+            if !s.estop_latched {
+                return .None
+            }
+            let next_mode: RobotMode = if s.battery == .Critical { .Failsafe } else { .Idle }
+            .Some(SafetyState {
+                mode: next_mode,
+                motors_energized: false,
+                estop_latched: false,
+                watchdog_ticks: 0,
+                battery: s.battery,
+            })
+        }
+        .WatchdogTick => {
+            if s.mode != .Armed && s.mode != .AutoNav {
+                return .None
+            }
+            let next_ticks = s.watchdog_ticks + 1
+            if next_ticks >= m.max_watchdog_ticks {
+                .Some(SafetyState {
+                    mode: .Failsafe,
+                    motors_energized: false,
+                    estop_latched: s.estop_latched,
+                    watchdog_ticks: next_ticks,
+                    battery: s.battery,
+                })
+            } else {
+                .Some(SafetyState {
+                    mode: s.mode,
+                    motors_energized: s.motors_energized,
+                    estop_latched: s.estop_latched,
+                    watchdog_ticks: next_ticks,
+                    battery: s.battery,
+                })
+            }
+        }
+        .FeedWatchdog => {
+            if s.watchdog_ticks == 0 || (s.mode != .Armed && s.mode != .AutoNav) {
+                return .None
+            }
+            .Some(SafetyState {
+                mode: s.mode,
+                motors_energized: s.motors_energized,
+                estop_latched: s.estop_latched,
+                watchdog_ticks: 0,
+                battery: s.battery,
+            })
+        }
+        .BatteryDrop => {
+            match s.battery {
+                .Nominal => .Some(SafetyState {
+                    mode: s.mode,
+                    motors_energized: s.motors_energized,
+                    estop_latched: s.estop_latched,
+                    watchdog_ticks: s.watchdog_ticks,
+                    battery: .Low,
+                }),
+                .Low => {
+                    let next_mode: RobotMode = if s.estop_latched { .EStop } else { .Failsafe }
+                    .Some(SafetyState {
+                        mode: next_mode,
+                        motors_energized: false,
+                        estop_latched: s.estop_latched,
+                        watchdog_ticks: 0,
+                        battery: .Critical,
+                    })
+                }
+                .Critical => .None,
+            }
+        }
+        .BatteryRecover => {
+            match s.battery {
+                .Critical => {
+                    let next_mode: RobotMode = if s.estop_latched { .EStop } else { .Idle }
+                    .Some(SafetyState {
+                        mode: next_mode,
+                        motors_energized: false,
+                        estop_latched: s.estop_latched,
+                        watchdog_ticks: 0,
+                        battery: .Low,
+                    })
+                }
+                .Low => .Some(SafetyState {
+                    mode: s.mode,
+                    motors_energized: s.motors_energized,
+                    estop_latched: s.estop_latched,
+                    watchdog_ticks: s.watchdog_ticks,
+                    battery: .Nominal,
+                }),
+                .Nominal => .None,
+            }
+        }
+    }
+}
+
+impl verify.Named<SafetyAction> for SafetyModel {
+    fn action_name(_m: SafetyModel, a: SafetyAction) -> str {
+        match a {
+            .Arm => "arm",
+            .Disarm => "disarm",
+            .EnterAuto => "enter_auto",
+            .ExitAuto => "exit_auto",
+            .TriggerEStop => "trigger_estop",
+            .ResetEStop => "reset_estop",
+            .WatchdogTick => "watchdog_tick",
+            .FeedWatchdog => "feed_watchdog",
+            .BatteryDrop => "battery_drop",
+            .BatteryRecover => "battery_recover",
+        }
+    }
+}
+
+impl verify.Model<SafetyState, SafetyAction> for SafetyModel {
+    fn init(_m: SafetyModel, mut out: Vec<SafetyState>) {
+        out.push(SafetyState.initial())
+    }
+
+    fn actions(m: SafetyModel, s: SafetyState, mut out: Vec<SafetyAction>) {
+        let all = [
+            SafetyAction.Arm,
+            SafetyAction.Disarm,
+            SafetyAction.EnterAuto,
+            SafetyAction.ExitAuto,
+            SafetyAction.TriggerEStop,
+            SafetyAction.ResetEStop,
+            SafetyAction.WatchdogTick,
+            SafetyAction.FeedWatchdog,
+            SafetyAction.BatteryDrop,
+            SafetyAction.BatteryRecover,
+        ]
+        for a in all {
+            if SafetyModel.apply(m, s, a).is_some() {
+                out.push(a)
+            }
+        }
+    }
+
+    fn step(m: SafetyModel, s: SafetyState, a: SafetyAction) -> Option<SafetyState> {
+        SafetyModel.apply(m, s, a)
+    }
+
+    fn check(m: SafetyModel, s: SafetyState, mut broken: Vec<verify.FailureId>) {
+        if (s.estop_latched || s.mode == .EStop) && s.motors_energized {
+            broken.push(verify.FailureId.invariant("estop", .Custom("motors_energized_during_estop")))
+        }
+        if (s.mode == .Idle || s.mode == .Failsafe) && s.motors_energized {
+            broken.push(verify.FailureId.invariant("idle_failsafe", .Custom("motors_energized_while_inactive")))
+        }
+        if s.battery == .Critical && (s.motors_energized || s.mode == .Armed || s.mode == .AutoNav) {
+            broken.push(verify.FailureId.invariant("battery", .Custom("active_with_critical_battery")))
+        }
+        if s.watchdog_ticks >= m.max_watchdog_ticks && s.motors_energized {
+            broken.push(verify.FailureId.invariant("watchdog", .Custom("motors_energized_after_timeout")))
+        }
+    }
+}
+
+test "safety state machine proves all invariants" {
+    let sp = verify.spec<SafetyModel, SafetyState, SafetyAction>(SafetyModel.new(3))
+    let space = sp.explore(.{ name: "robot_safety", deadlock: false })
+    assert space.is_exhausted()
+    assert space.states_len() > 0
+}
+
+test "mutation gate catches planted estop bug" {
+    let buggy = SafetyModel { max_watchdog_ticks: 3, buggy_estop: true }
+    let explored = verify.spec<SafetyModel, SafetyState, SafetyAction>(buggy)
+        .try_explore(.{ name: "robot_safety_buggy", deadlock: false })
+    verify.assert_all_break([
+        verify.breaks(
+            "buggy_estop_keeps_motors_on",
+            explored.verdict,
+            op: .Some("estop"),
+            kind: .Some(.Custom("motors_energized_during_estop")),
+        ),
+    ])
+}

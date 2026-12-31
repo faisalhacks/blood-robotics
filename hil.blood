@@ -1,0 +1,170 @@
+namespace blood_robotics
+
+/// Hardware abstraction service for robotics control loops.
+/// Swap real hardware drivers (Linux GPIO/CAN/SPI) with simulated physics via `provide`.
+pub service RobotHw {
+    fn read_pose() -> Pose2D
+    fn read_battery() -> BatteryLevel
+    fn estop_active() -> bool
+    fn command_wheels(wheels: WheelVelocities)
+    fn step_physics(dt: f64)
+}
+
+/// Runs one closed-loop control tick: checks safety/E-stop/battery, computes PID + IK, and commands wheels.
+pub fn control_tick_x(
+    drive_cfg: DiffDriveConfig,
+    pid_cfg: PidConfig,
+    pid_state: PidState,
+    safety: SafetyState,
+    safety_model: SafetyModel,
+    target_x: f64,
+    dt: f64,
+) -> (SafetyState, PidState) needs { RobotHw } {
+    let mut_safety = safety
+
+    if RobotHw.estop_active() && !mut_safety.estop_latched {
+        if SafetyModel.apply(safety_model, mut_safety, .TriggerEStop) is .Some(s) {
+            mut_safety = s
+        }
+    }
+
+    if RobotHw.read_battery() == .Critical && mut_safety.battery != .Critical {
+        mut_safety = SafetyState {
+            mode: if mut_safety.estop_latched { .EStop } else { .Failsafe },
+            motors_energized: false,
+            estop_latched: mut_safety.estop_latched,
+            watchdog_ticks: 0,
+            battery: .Critical,
+        }
+    }
+
+    if !mut_safety.motors_energized || mut_safety.estop_latched {
+        RobotHw.command_wheels(WheelVelocities { left: 0.0, right: 0.0 })
+        RobotHw.step_physics(dt)
+        return (mut_safety, pid_state)
+    }
+
+    let pose = RobotHw.read_pose()
+    let (v_cmd, next_pid) = pid_step(pid_cfg, pid_state, target_x, pose.x, dt)
+    let wheels = diff_drive_ik(drive_cfg, Twist2D { linear: v_cmd, angular: 0.0 })
+    RobotHw.command_wheels(wheels)
+    RobotHw.step_physics(dt)
+    (mut_safety, next_pid)
+}
+
+pub struct SimHwState {
+    pub pose: std.cell.Cell<Pose2D>,
+    pub wheels: std.cell.Cell<WheelVelocities>,
+}
+
+pub fn SimHwState.new(initial_pose: Pose2D) -> SimHwState {
+    SimHwState {
+        pose: std.cell.Cell.new<Pose2D>(initial_pose),
+        wheels: std.cell.Cell.new<WheelVelocities>(WheelVelocities { left: 0.0, right: 0.0 }),
+    }
+}
+
+/// In-memory simulated differential-drive hardware layer for deterministic HIL testing.
+pub layer SimRobotHw(
+    drive_cfg: DiffDriveConfig,
+    move sim: SimHwState,
+    estop: bool,
+    battery: BatteryLevel,
+): RobotHw {
+    fn read_pose() -> Pose2D {
+        sim.pose.get()
+    }
+
+    fn read_battery() -> BatteryLevel {
+        battery
+    }
+
+    fn estop_active() -> bool {
+        estop
+    }
+
+    fn command_wheels(cmd: WheelVelocities) {
+        sim.wheels.set(cmd)
+    }
+
+    fn step_physics(dt: f64) {
+        let twist = diff_drive_fk(drive_cfg, sim.wheels.get())
+        sim.pose.set(integrate_pose(sim.pose.get(), twist, dt))
+    }
+}
+
+test "hil waypoint navigation reaches target" {
+    let drive_cfg = DiffDriveConfig { wheel_base: 0.4, max_wheel_speed: 3.0 }
+    let pid_cfg = PidConfig {
+        kp: 1.8,
+        ki: 0.0,
+        kd: 0.15,
+        output_min: -3.0,
+        output_max: 3.0,
+        integral_min: -2.0,
+        integral_max: 2.0,
+    }
+    let safety_model = SafetyModel.new(10)
+    let .Some(safety) = SafetyModel.apply(safety_model, SafetyState.initial(), .Arm) else {
+        assert false
+        return
+    }
+    let pid_state = PidState.new()
+    let dt: f64 = 0.05
+    let sim = SimHwState.new(Pose2D.origin())
+
+    provide { SimRobotHw(drive_cfg, move sim, false, .Nominal) } {
+        for _ in 0..240 {
+            let (next_safety, next_pid) = control_tick_x(
+                drive_cfg,
+                pid_cfg,
+                pid_state,
+                safety,
+                safety_model,
+                4.0,
+                dt,
+            )
+            safety = next_safety
+            pid_state = next_pid
+        }
+        let final_pose = RobotHw.read_pose()
+        assert abs_f64(4.0 - final_pose.x) < 0.05
+        assert abs_f64(final_pose.y) < 1.0e-6
+    }
+}
+
+test "hil estop immediately halts motors" {
+    let drive_cfg = DiffDriveConfig { wheel_base: 0.4, max_wheel_speed: 3.0 }
+    let pid_cfg = PidConfig {
+        kp: 1.8,
+        ki: 0.1,
+        kd: 0.15,
+        output_min: -3.0,
+        output_max: 3.0,
+        integral_min: -2.0,
+        integral_max: 2.0,
+    }
+    let safety_model = SafetyModel.new(10)
+    let .Some(safety) = SafetyModel.apply(safety_model, SafetyState.initial(), .Arm) else {
+        assert false
+        return
+    }
+    let pid_state = PidState.new()
+    let dt: f64 = 0.05
+    let sim = SimHwState.new(Pose2D.origin())
+
+    provide { SimRobotHw(drive_cfg, move sim, true, .Nominal) } {
+        let (next_safety, _) = control_tick_x(
+            drive_cfg,
+            pid_cfg,
+            pid_state,
+            safety,
+            safety_model,
+            10.0,
+            dt,
+        )
+        assert next_safety.mode == .EStop
+        assert !next_safety.motors_energized
+        assert abs_f64(RobotHw.read_pose().x) < 1.0e-9
+    }
+}
