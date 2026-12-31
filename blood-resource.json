@@ -1,0 +1,8 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
+  "name": "blood-robotics",
+  "kind": "package",
+  "summary": "Verified robotics control, PID/IK, formal E-stop/watchdog proofs (pkg/verify), and effect-isolated HIL simulation in pure Blood.",
+  "url": "https://github.com/faisalhacks/blood-robotics"
+}
